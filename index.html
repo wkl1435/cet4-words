@@ -926,8 +926,14 @@ $('#btnQuiz').onclick = startQuiz;
 
 /* ---------- 发音：系统语音优先，失败自动切在线音频 ---------- */
 let VOICES = [];
-let ttsBroken = false;
+/* TTS 连续失败计数：连续 3 次才停用，不再一次失败就永久切换 */
+let ttsFailStreak = 0;
+let ttsRecoverAt = 0;          /* 停用冷却结束时间戳 */
+const TTS_FAIL_LIMIT = 3;
+const TTS_COOLDOWN = 60000;    /* 冷却 60 秒后重新尝试系统语音 */
 let audioEl = null;
+let lastPlayAt = 0;            /* 连点防抖 */
+const TAP_GUARD = 280;         /* 280ms 内的重复点击视为同一次 */
 
 function refreshVoices() {
   try { VOICES = (window.speechSynthesis && speechSynthesis.getVoices()) || []; }
@@ -936,20 +942,55 @@ function refreshVoices() {
 if ('speechSynthesis' in window) {
   refreshVoices();
   speechSynthesis.onvoiceschanged = refreshVoices;
+  /* 页面进入后台时取消待播，避免"排队后突然一起响" */
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { try { speechSynthesis.cancel(); } catch (e) {} }
+  });
 }
 
 function voiceMode() {
   return (state.settings && state.settings.voiceMode) || 'auto';
 }
 
+/* TTS 当前是否可用（考虑失败冷却） */
+function ttsUsable() {
+  if (!('speechSynthesis' in window)) return false;
+  if (!VOICES.length) return false;
+  if (ttsFailStreak < TTS_FAIL_LIMIT) return true;
+  return Date.now() > ttsRecoverAt;   /* 冷却到期后重试 */
+}
+
+function markTtsFail() {
+  ttsFailStreak++;
+  if (ttsFailStreak >= TTS_FAIL_LIMIT) ttsRecoverAt = Date.now() + TTS_COOLDOWN;
+}
+
+function markTtsOk() { ttsFailStreak = 0; ttsRecoverAt = 0; }
+
 function pickVoice() {
   const en = VOICES.filter(v => /^en/i.test(v.lang));
-  return en.find(v => /en[-_]US/i.test(v.lang)) || en[0] || null;
+  if (!en.length) return null;
+  /* 优先本地语音（Google 在线语音在弱网下会卡住，不作为首选） */
+  return en.find(v => /en[-_]US/i.test(v.lang) && v.localService)
+    || en.find(v => /en[-_]US/i.test(v.lang))
+    || en.find(v => /en[-_]GB/i.test(v.lang))
+    || en[0];
+}
+
+/* 统一释放旧音频，避免多个 Audio 实例抢声道 */
+function releaseAudio() {
+  if (!audioEl) return;
+  try {
+    audioEl.onended = null;
+    audioEl.onerror = null;
+    audioEl.pause();
+  } catch (e) {}
+  audioEl = null;
 }
 
 function playOne(url, onFail, quiet) {
   try {
-    if (audioEl) { audioEl.onerror = null; audioEl.pause(); }
+    releaseAudio();
     const a = new Audio();
     a.preload = 'auto';
     a.referrerPolicy = 'no-referrer';
@@ -961,7 +1002,8 @@ function playOne(url, onFail, quiet) {
     const p = a.play();
     if (p && p.catch) p.catch(err => {
       if (err && err.name === 'NotAllowedError') {
-        if (!quiet) toast('浏览器拦截了自动播放，请再点一次 🔊');
+        /* 自动播放被拦截：不当作失败，但明确提示，且不重复计数 */
+        if (!quiet) toast('浏览器拦截了播放，请再点一次 🔊');
         return;
       }
       fail();
@@ -976,7 +1018,7 @@ function playWords(words, quiet) {
     const w = words[i++];
     const url = 'https://dict.youdao.com/dictvoice?audio=' + encodeURIComponent(w) + '&type=2';
     try {
-      if (audioEl) { audioEl.onended = null; audioEl.onerror = null; audioEl.pause(); }
+      releaseAudio();
       const a = new Audio();
       a.preload = 'auto';
       a.referrerPolicy = 'no-referrer';
@@ -1011,12 +1053,17 @@ function playOnline(word, quiet) {
 function speak(text, quiet) {
   const clean = String(text).replace(/[^A-Za-z'\- ]/g, ' ').replace(/\s+/g, ' ').trim();
   if (!clean) return;
+
+  /* 连点防抖：同一瞬间的重复点击直接忽略，避免互相打断 */
+  const now = Date.now();
+  if (!quiet && now - lastPlayAt < TAP_GUARD) return;
+  lastPlayAt = now;
+
   const mode = voiceMode();
-  const noVoice = !VOICES.length;
-  if (mode === 'audio' || ttsBroken || !('speechSynthesis' in window) ||
-      (mode === 'auto' && noVoice)) {
+  if (mode === 'audio' || !ttsUsable()) {
     return playOnline(clean, quiet);
   }
+
   try { speechSynthesis.cancel(); } catch (e) {}
   setTimeout(() => {
     let started = false;
@@ -1027,39 +1074,43 @@ function speak(text, quiet) {
       u.volume = 1;
       const v = pickVoice();
       if (v) u.voice = v;
-      u.onstart = () => { started = true; };
+      u.onstart = () => { started = true; markTtsOk(); };
+      u.onerror = () => { if (!started) markTtsFail(); };
       speechSynthesis.speak(u);
     } catch (e) {
-      if (!quiet) ttsBroken = true;
+      markTtsFail();
       return playOnline(clean, quiet);
     }
+    /* 冷启动可能超过 1.2 秒，放宽到 2.5 秒再判定失败 */
     setTimeout(() => {
       if (started) return;
-      if (!quiet) ttsBroken = true;
+      markTtsFail();
       try { speechSynthesis.cancel(); } catch (e) {}
       playOnline(clean, quiet);
-    }, 1200);
-  }, 70);
+    }, 2500);
+  }, 60);
 }
 
 function speakId(id) { const c = BY_ID[id]; if (c) speak(c.w); }
 
 function ttsSentence(text) {
-  if (!('speechSynthesis' in window)) return toast('例句音频暂时不可用');
+  if (!ttsUsable()) return playOnline(text, false);
   try {
     speechSynthesis.cancel();
     const u = new SpeechSynthesisUtterance(text);
     u.lang = 'en-US'; u.rate = 0.9;
     const v = pickVoice(); if (v) u.voice = v;
+    u.onstart = () => markTtsOk();
+    u.onerror = () => markTtsFail();
     speechSynthesis.speak(u);
-  } catch (e) { toast('例句音频暂时不可用'); }
+  } catch (e) { markTtsFail(); playOnline(text, false); }
 }
 
 function playExample(id) {
   const c = BY_ID[id];
   if (!c || !c.ex) return;
   try {
-    if (audioEl) { audioEl.onerror = null; audioEl.pause(); }
+    releaseAudio();
     const a = new Audio();
     a.preload = 'auto';
     a.referrerPolicy = 'no-referrer';
@@ -1343,16 +1394,21 @@ $('#btnReset').onclick = () => {
 $('#setNew').onchange = e => { state.settings.newPerDay = +e.target.value || 0; save(); };
 $('#setVoice').onchange = e => {
   state.settings.voiceMode = e.target.value;
-  ttsBroken = false;
+  markTtsOk();                       /* 切换发音方式时重置 TTS 状态 */
   save();
   toast(e.target.value === 'audio' ? '已切换为在线发音' : '已切换发音方式');
 };
 $('#btnTestVoice').onclick = () => {
-  ttsBroken = false;
+  markTtsOk();
+  const before = ttsFailStreak;
   speak('vocabulary');
   setTimeout(() => {
-    toast(ttsBroken ? '系统语音不可用，已自动用在线音频' : '正在播放：vocabulary');
-  }, 1400);
+    const fell = ttsFailStreak > before;
+    const cacheable = 'caches' in window && location.protocol === 'https:';
+    toast(fell
+      ? '系统语音不可用，已自动用在线音频' + (cacheable ? '（该词已缓存，下次更快）' : '')
+      : '正在播放：vocabulary');
+  }, 2600);
 };
 $('#btnVoiceHelp').onclick = () => {
   const lines = [
